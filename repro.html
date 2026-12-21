@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Style recalculation after an inherited custom property changes</title>
+<style>
+  body { font: 16px system-ui; margin: 24px }
+  button, select { font: inherit }
+  label { display: inline-block; margin: 0 12px 12px 0 }
+  #scope { --stable: 0px }
+  .grid { display: grid; grid-template-columns: repeat(80, 5px); gap: 1px }
+</style>
+<style id="variants"></style>
+<h1>Inherited custom property updates</h1>
+<p>Record in DevTools Performance, click Run, then select “16 inherited changes” and check Recalculate Style.</p>
+<p>The test changes <code>--edited</code> on the ancestor. No declaration reads it.</p>
+<fieldset>
+  <legend>Grid settings</legend>
+  <label>Cells using var(--stable)
+    <select id="fraction">
+      <option selected>0</option><option>1</option><option>25</option><option>100</option>
+    </select> %
+  </label>
+  <label>Cells <select id="size"><option>1600</option><option>4000</option></select></label>
+  <label>Extra matching rules
+    <select id="rules"><option>0</option><option>8</option><option selected>40</option></select>
+  </label>
+  <label><input id="nested" type="checkbox" checked> One wrapper</label>
+  <label><input id="unused" type="checkbox"> Declare --unused-local on each cell</label>
+  <button id="run">Run</button>
+</fieldset>
+<p><output id="report">Ready</output></p>
+<div id="scope" aria-hidden="true"></div>
+<script>
+  const scope = document.querySelector('#scope')
+  const report = document.querySelector('#report')
+  const controls = document.querySelector('fieldset')
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+
+  async function setup() {
+    const percent = Number(document.querySelector('#fraction').value)
+    const size = Number(document.querySelector('#size').value)
+    const rules = Number(document.querySelector('#rules').value)
+    const nested = document.querySelector('#nested').checked
+    const unused = document.querySelector('#unused').checked
+    scope.style.setProperty('--edited', '1px')
+
+    // Change declaration values while keeping the matching selectors identical.
+    const base = 'i { ' + (unused ? '--unused-local: 0px; ' : '') +
+      'height: 5px; background: #368b9f; box-sizing: border-box }'
+    const groups = Array.from({length: 100}, (_, i) =>
+      '.g' + i + '{outline-offset:' + (i < percent ? 'var(--stable)' : '0px') + '}')
+    const common = Array.from({length: rules}, (_, i) => '.c' + i + '{outline-style:none}')
+    document.querySelector('#variants').textContent = [base, ...groups, ...common].join('\n')
+    const classes = Array.from({length: rules}, (_, i) => ' c' + i).join('')
+    const grid = nested ? document.createElement('div') : scope
+    scope.replaceChildren()
+    scope.className = ''
+    grid.className = 'grid'
+    if (nested) scope.append(grid)
+    for (let i = 0; i < size; i++) {
+      const cell = document.createElement('i')
+      cell.className = 'g' + (i % 100) + classes
+      grid.append(cell)
+    }
+    await frame()
+    await frame()
+  }
+
+  async function update(count) {
+    for (let i = 0; i < count; i++) {
+      scope.style.setProperty('--edited', i % 2 ? '1px' : '2px')
+      await frame()
+    }
+  }
+
+  document.querySelector('#run').onclick = async () => {
+    controls.disabled = true
+    try {
+      report.textContent = 'Running…'
+      await setup()
+      await frame()
+      await update(4)
+      await frame()
+      performance.mark('edits-start')
+      await update(16)
+      performance.mark('edits-end')
+      const result = performance.measure('16 inherited changes', 'edits-start', 'edits-end')
+      report.textContent = Math.round(result.duration) + ' ms elapsed, including frame waits. See DevTools for style time.'
+    } finally {
+      controls.disabled = false
+    }
+  }
+  setup()
+</script>
+</html>
