@@ -1,0 +1,150 @@
+diff --git a/third_party/blink/renderer/core/css/css_variable_data.h b/third_party/blink/renderer/core/css/css_variable_data.h
+index 6100975..ab2b35c 100644
+--- a/third_party/blink/renderer/core/css/css_variable_data.h
++++ b/third_party/blink/renderer/core/css/css_variable_data.h
+@@ -28,8 +28,13 @@ enum class VariableDataFeature : uint8_t {
+   kHasDashedFunctions = 1 << 3,
+   kHasReferences = 1 << 4,
+   kHasRandomFunctions = 1 << 5,
++  // The value was built by substitution and its last token is a ')'. No
++  // comment is ever needed after one (see NeedsInsertedComment()), so such a
++  // value can be appended to another without tokenizing it again.
++  // This is a hint; it is not set for all values that end in a ')'.
++  kEndsWithRightParenthesis = 1 << 6,
+ };
+-static constexpr size_t kVariableDataFeatureBits = 6;
++static constexpr size_t kVariableDataFeatureBits = 7;
+ using VariableDataFeatures = unsigned;
+ 
+ class CORE_EXPORT CSSVariableData : public GarbageCollected<CSSVariableData> {
+@@ -168,13 +173,11 @@ class CORE_EXPORT CSSVariableData : public GarbageCollected<CSSVariableData> {
+   // https://randomascii.wordpress.com/2010/06/06/bit-field-packing-with-visual-c/
+ 
+   // Enough for storing up to 2MB (and then some), cf. kMaxSubstitutionBytes.
+-  // The remaining 2 bits are kept in reserve for future use.
+   const unsigned length_ : 22;
+   VariableDataFeatures features_ : kVariableDataFeatureBits;
+   const unsigned is_animation_tainted_ : 1;       // bool.
+   const unsigned is_attr_tainted_ : 1;            // bool.
+   const unsigned is_8bit_ : 1;                    // bool.
+-  unsigned /* unused_ */ : 1;
+ 
+   // The actual character data is stored after this.
+ };
+diff --git a/third_party/blink/renderer/core/css/resolver/style_cascade.cc b/third_party/blink/renderer/core/css/resolver/style_cascade.cc
+index deca0c0..df5c401 100644
+--- a/third_party/blink/renderer/core/css/resolver/style_cascade.cc
++++ b/third_party/blink/renderer/core/css/resolver/style_cascade.cc
+@@ -1157,8 +1157,40 @@ bool StyleCascade::TokenSequence::Append(const CSSValue* value,
+ bool StyleCascade::TokenSequence::Append(CSSVariableData* data,
+                                          bool is_attr_tainted,
+                                          wtf_size_t byte_limit) {
+-  return Append(data->OriginalText(), is_attr_tainted,
+-                data->IsAnimationTainted(), byte_limit);
++  // The features of a value are a superset of the features of its tokens
++  // (they also cover e.g. unused fallbacks), so if there are none, scanning
++  // the tokens cannot find any. Values with other features must be scanned, so
++  // that we do not report dependencies that are not in the substituted text.
++  if (data->GetVariableDataFeatures() !=
++      static_cast<VariableDataFeatures>(
++          VariableDataFeature::kEndsWithRightParenthesis)) {
++    return Append(data->OriginalText(), is_attr_tainted,
++                  data->IsAnimationTainted(), byte_limit);
++  }
++
++  // Tokenizing the whole value on every substitution makes nested var()
++  // references expensive, as each level contains the text of all the levels
++  // below it. Here, only the first token is needed.
++  const StringView text = data->OriginalText();
++  // https://drafts.csswg.org/css-variables/#long-variables
++  if (original_text_.length() + text.length() > byte_limit) {
++    return false;
++  }
++  const size_t start = original_text_.length();
++  CSSTokenizer tokenizer(text);
++  if (NeedsInsertedComment(last_token_,
++                           tokenizer.TokenizeSingleWithComments())) {
++    original_text_.Append("/**/");
++  }
++  original_text_.Append(text);
++  last_token_ = last_non_whitespace_token_ =
++      CSSParserToken(kRightParenthesisToken, CSSParserToken::kBlockEnd);
++  if (is_attr_tainted) {
++    attr_taint_ranges_.emplace_back(
++        std::make_pair(start, original_text_.length()));
++  }
++  is_animation_tainted_ |= data->IsAnimationTainted();
++  return true;
+ }
+ 
+ void StyleCascade::TokenSequence::Append(const CSSParserToken& token,
+@@ -1191,8 +1223,16 @@ bool StyleCascade::TokenSequence::Append(TokenSequence& sequence,
+ CSSVariableData* StyleCascade::TokenSequence::BuildVariableData() {
+   CHECK(!(features_ & static_cast<VariableDataFeatures>(
+                           VariableDataFeature::kHasReferences)));
++  VariableDataFeatures features = features_;
++  const wtf_size_t length = original_text_.length();
++  // Substituted text can end in a lone '\\', which escapes a ')' after it.
++  if (last_token_.GetType() == kRightParenthesisToken && length >= 2 &&
++      original_text_[length - 1] == ')' && original_text_[length - 2] != '\\') {
++    features |= static_cast<VariableDataFeatures>(
++        VariableDataFeature::kEndsWithRightParenthesis);
++  }
+   return CSSVariableData::Create(original_text_, is_animation_tainted_,
+-                                 !attr_taint_ranges_.empty(), features_);
++                                 !attr_taint_ranges_.empty(), features);
+ }
+ 
+ const CSSValue* StyleCascade::Resolve(
+diff --git a/third_party/blink/renderer/core/css/resolver/style_cascade_test.cc b/third_party/blink/renderer/core/css/resolver/style_cascade_test.cc
+index 61e66eb..c82dbca 100644
+--- a/third_party/blink/renderer/core/css/resolver/style_cascade_test.cc
++++ b/third_party/blink/renderer/core/css/resolver/style_cascade_test.cc
+@@ -1546,6 +1546,47 @@ TEST_F(StyleCascadeTest, EmUnitNonCycle) {
+   EXPECT_EQ("100px", cascade.ComputedValue("font-size"));
+ }
+ 
++TEST_F(StyleCascadeTest, NestedSubstitutionEndingInParenthesis) {
++  TestCascade cascade(GetDocument());
++  cascade.Add("--a", "1");
++  cascade.Add("--b", "calc(var(--a) + 1)");
++  cascade.Add("--c", "var(--b)");
++  cascade.Add("--d", "var(--c)var(--a)");
++  cascade.Add("--e", "var(--a)var(--c)");
++  cascade.Add("--f", "var(--unknown, var(--c))var(--a)");
++  cascade.Apply();
++
++  EXPECT_EQ("calc(1 + 1)", cascade.ComputedValue("--c"));
++  // Nothing is needed after a ')', but a number before a function needs a
++  // comment to stay a number.
++  EXPECT_EQ("calc(1 + 1)1", cascade.ComputedValue("--d"));
++  EXPECT_EQ("1/**/calc(1 + 1)", cascade.ComputedValue("--e"));
++  EXPECT_EQ("calc(1 + 1)1", cascade.ComputedValue("--f"));
++}
++
++TEST_F(StyleCascadeTest, NestedSubstitutionEndingInEscapedParenthesis) {
++  TestCascade cascade(GetDocument());
++  // The '\' escapes the ')' after it, so --b ends in an identifier.
++  cascade.Add("--a", "foo\\");
++  cascade.Add("--b", "(var(--a))");
++  cascade.Add("--c", "var(--b)bar");
++  cascade.Apply();
++
++  EXPECT_EQ("(foo\\)/**/bar", cascade.ComputedValue("--c"));
++}
++
++TEST_F(StyleCascadeTest, NestedSubstitutionKeepsFontSizeCycle) {
++  RegisterProperty(GetDocument(), "--c", "<length>", "0px", false);
++  TestCascade cascade(GetDocument());
++  cascade.Add("--a", "calc(1em + 1px)");
++  cascade.Add("--b", "calc(var(--a) + 1px)");
++  cascade.Add("--c", "var(--b)");
++  cascade.Add("font-size", "var(--c)");
++  cascade.Apply();
++
++  EXPECT_EQ("0px", cascade.ComputedValue("--c"));
++}
++
+ TEST_F(StyleCascadeTest, EmUnitCycle) {
+   RegisterProperty(GetDocument(), "--x", "<length>", "0px", false);
+ 

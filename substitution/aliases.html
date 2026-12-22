@@ -1,0 +1,44 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Cost of nested custom property substitution</title>
+<style>
+  body { font: 16px system-ui; margin: 24px }
+  button, input { font: inherit }
+  #cells p { margin: 0; height: 1px }
+</style>
+<h1>Nested custom property substitution</h1>
+<p>Each of 441 elements passes one inherited value through a chain of aliases. No property reads the result.</p>
+<label>Terms in the value <input id="terms" type="number" min="1" max="2000" value="200"></label>
+<button id="run">Run</button>
+<pre><output id="report">Ready</output></pre>
+<div id="cells"></div>
+<script>
+  const root = document.documentElement
+  const report = document.querySelector('#report')
+  const frame = () => new Promise(resolve => requestAnimationFrame(resolve))
+  const variants = document.head.appendChild(document.createElement('style'))
+  async function measure(aliases, terms) {
+    variants.textContent = `:root { --value: calc(var(--time) ${'+ 0.125 '.repeat(terms)}) }
+      #cells p { --p0: var(--value); ${Array.from({ length: aliases }, (_, i) => `--p${i + 1}: var(--p${i});`).join(' ')} }`
+    // A unique inline style stops elements from sharing one resolved style.
+    document.querySelector('#cells').innerHTML =
+      Array.from({ length: 441 }, (_, i) => `<p style="--id: ${i}"></p>`).join('')
+    const last = document.querySelector('#cells p:last-child')
+    const times = []
+    for (let i = 0; i < 16; i++) {
+      await frame()
+      const start = performance.now()
+      root.style.setProperty('--time', String(i))
+      getComputedStyle(last).getPropertyValue('--p' + aliases)
+      if (i > 3) times.push(performance.now() - start)
+    }
+    return times.sort((a, b) => a - b)[times.length >> 1]
+  }
+  document.querySelector('#run').onclick = async () => {
+    const terms = Number(document.querySelector('#terms').value)
+    report.textContent = 'Running…'
+    const lines = []
+    for (const aliases of [0, 5, 10, 20]) lines.push(`${aliases} aliases: ${(await measure(aliases, terms)).toFixed(1)} ms per update`)
+    report.textContent = lines.join('\n')
+  }
+</script>

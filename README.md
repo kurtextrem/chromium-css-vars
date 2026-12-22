@@ -51,6 +51,8 @@ Can Blink reuse matched rules when the only change is to an inherited custom pro
 
 In the [ring animation from comment 12](https://issues.chromium.org/issues/342214592#comment12), the colors depend on the changing time variable. In a separate recording on the same Chrome build, 6,324 of 6,494 style samples include [the substitution path](https://chromium.googlesource.com/chromium/src/+/refs/tags/159.0.8154.113/third_party/blink/renderer/core/css/resolver/style_cascade.cc#1245). Only 11 include rule matching. In the wrapped grid with the unchanged variable reference, zero of 2,048 style samples include that substitution path.
 
+The cost of that substitution path is a separate problem. See [substitution/](substitution/README.md).
+
 ## Inspect the data
 
 - Download [the symbolized profiles](https://raw.githubusercontent.com/kurtextrem/chromium-css-vars/main/profiles/blink.speedscope.json) and open the file in [Speedscope](https://www.speedscope.app/). Use the profile menu to switch cases. The first four are the variable reference, literal, unused declaration and ring animation.
